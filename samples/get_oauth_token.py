@@ -1,8 +1,9 @@
-""" This script shows how to obtain an access token using the OAuth Server-to-Server workflow
+""" 
+This script shows how to obtain an access token using the OAuth Server-to-Server workflow
 
 License: MIT License
 
-    Copyright (c) 2023 Adobe Inc.
+    Copyright (c) 2027 Adobe Inc.
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to deal
@@ -23,27 +24,32 @@ License: MIT License
     SOFTWARE.
 
 Documentation:
-    https://developer.adobe.com/developer-console/docs/guides/authentication
+https://developer.adobe.com/developer-console/docs/guides/authentication/ServerToServerAuthentication/
 """
-
-import json
 
 import requests
 
 CLIENT_ID = ''
 CLIENT_SECRET = ''
-URL = 'https://ims-na1.adobelogin.com/ims/token/v2'
-def get_authorization():
-    b = ('grant_type=client_credentials&'
-         'client_id=' + CLIENT_ID + '&'
-         'client_secret=' + CLIENT_SECRET + '&'
-         'scope=openid,AdobeID,user_management_sdk')
-    h = {'Accept': 'application/json',
-         'Content-Type': 'application/x-www-form-urlencoded'}
-    
-    r = requests.request('POST', URL, headers=h, data=b)
-    return json.loads(r.text)
+URL = 'https://ims-na1.adobelogin.com/ims/token/v3'
 
-if __name__ == '__main__':
-   req = get_authorization()
-   print(req)
+
+def get_authorization():
+    payload = {
+        "grant_type": "client_credentials",
+        "client_id": CLIENT_ID,
+        "client_secret": CLIENT_SECRET,
+        "scope": "openid,AdobeID,user_management_sdk",
+    }
+    headers = {
+        "Accept": "application/json",
+    }
+    response = requests.post(URL,headers=headers,data=payload, timeout=30)
+    response.raise_for_status()
+
+    return response.json()
+
+
+if __name__ == "__main__":
+    authorization = get_authorization()
+    print(authorization)

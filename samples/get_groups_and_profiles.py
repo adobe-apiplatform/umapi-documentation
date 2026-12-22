@@ -1,8 +1,9 @@
-""" This script shows how to get all groups and product profiles associated with the Org
+""" 
+This script shows how to obtain the entire list of groups of the Org
 
 License: MIT License
 
-    Copyright (c) 2023 Adobe Inc.
+    Copyright (c) 2027 Adobe Inc.
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to deal
@@ -24,84 +25,193 @@ License: MIT License
 
 Documentation:
     https://adobe-apiplatform.github.io/umapi-documentation/en/api/group.html
-    GET /v2/usermanagement/groups/{orgId}/{page}
 """
 
+import csv
 import json
 import requests
 
-# access token obtained via OAuth S2S workflow
+from random import randint
+from time import sleep
+from urllib.parse import quote
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone
+
+# FILL IN THESE DETAILS
+#----------------------
 ACCESS_TOKEN = ''
 CLIENT_ID = ''
 ORG_ID = ''
+CSV_FILENAME = 'all_groups.csv'
+#----------------------
+
+# base API endpoint
 UMAPI_URL = 'https://usermanagement.adobe.io/v2/usermanagement/groups/'
-# default call management settings
+
+# API retry settings
 MAX_RETRIES = 4
 TIMEOUT = 120.0
 RANDOM_MAX = 5
 FIRST_DELAY = 3
+RETRY_STATUS_CODES = {429, 502, 503, 504}
+
+# THROTTLING WARNING: do not run this script more than once an hour
+
+def get_retry_delay(response, attempt):
+    """
+    Calculate retry delay using exponential backoff with jitter.
+    If the API provides a Retry-After header, it uses its value.
+    """
+    retry_after = response.headers.get('Retry-After')
+    if retry_after:
+        try:
+            return max(0, int(retry_after))
+        except ValueError:
+            try:
+                retry_date = parsedate_to_datetime(retry_after)
+                if retry_date.tzinfo is None:
+                    retry_date = retry_date.replace(tzinfo=timezone.utc)
+                return max(0, (retry_date - datetime.now(timezone.utc)).total_seconds())
+            except (TypeError, ValueError, OverflowError):
+                pass
+
+    # Exponential backoff with random jitter
+    delay = FIRST_DELAY * (2 ** (attempt - 1)) + randint(0, RANDOM_MAX)
+    return delay
+
+def make_call(method, url, body=None, session=None):
+    """
+    Execute an Adobe UMAPI request with retry handling.
+    """
+    headers = {
+        'Accept': 'application/json',
+        'x-api-key': CLIENT_ID,
+        'Authorization': f'Bearer {ACCESS_TOKEN}'
+    }
+    requester = session if session is not None else requests
+
+    for num_attempt in range(1, MAX_RETRIES + 1):
+        try:
+            print(f'Calling {method} {url} (attempt {num_attempt}/{MAX_RETRIES})')
+            request_kwargs = {'headers': headers, 'timeout': TIMEOUT}
+            if body is not None:
+                request_kwargs['json'] = body
+            response = requester.request(method, url, **request_kwargs)
+
+            if response.status_code == 200:
+                return response.json()
+
+            # Retryable HTTP status codes
+            elif response.status_code in RETRY_STATUS_CODES:
+                print(f'UMAPI temporary error: HTTP {response.status_code}')
+                if num_attempt == MAX_RETRIES:
+                    response.raise_for_status()
+                retry_wait = get_retry_delay(response, num_attempt)
+
+            # Non-retryable HTTP errors
+            else:
+                print(
+                    f'Unexpected HTTP Status: '
+                    f'{response.status_code}: {response.text}'
+                )
+                response.raise_for_status()
+                raise RuntimeError(
+                    f'Unexpected HTTP status: {response.status_code}'
+                )
+
+        # Retry temporary connection failures
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            print(f'Connection error: {e}')
+            if num_attempt == MAX_RETRIES:
+                raise RuntimeError(f'UMAPI request failed after {MAX_RETRIES} attempts')
+            retry_wait = (FIRST_DELAY * (2 ** (num_attempt - 1)) + randint(0, RANDOM_MAX))
+
+        if num_attempt < MAX_RETRIES:
+            print(f'Next retry in {retry_wait:.2f} seconds...')
+            sleep(retry_wait)
+
+    raise RuntimeError(f'UMAPI request failed after {MAX_RETRIES} attempts')
 
 
 def get_groups_and_profiles():
-    """ returns a list of dict objects, one for each group """
+    """
+    Retrieve all objects of 'group' type:
+    user groups, roles and product profiles of the Org
+    """
     page_index = 0
-    url = UMAPI_URL + ORG_ID + '/' + str(page_index)
+    groups_list = []
     method = 'GET'
-    done = False
-    all_groups = []
-    # resolve multiple page results
-    while not done:
-        r = make_call(method, url)
-        last_page = r['lastPage']
-        if last_page:
-            all_groups.extend(r['groups'])
-            done = True
-        else:
-            all_groups.extend(r['groups'])
+
+    with requests.Session() as session:
+        while True:
+            url = UMAPI_URL + ORG_ID  + '/' + str(page_index)
+            response = make_call(method, url, session=session)
+
+            # Validate API response
+            if not isinstance(response, dict):
+                raise ValueError(f'Invalid API response on page {page_index}')
+
+            # Add users from current page
+            groups_list.extend(response['groups'])
+            print(f'Page {page_index}: {len(response["groups"])} groups retrieved')
+
+            # Stop when last page is reached
+            if response['lastPage']:
+                break
+
+            # Increment page index
             page_index += 1
-    return all_groups
+    return groups_list
 
-def make_call(method, url, body={}):
+def export_groups_to_csv(groups, filename):
     """
-    call manager function with retry mechanism which returns
-    the API response as a dict
+    Export the retrieved users to a CSV file.
     """
-    retry_wait = 0
-    h = {'Accept' : 'application/json',
-         'x-api-key' : CLIENT_ID,
-         'Authorization' : 'Bearer ' + ACCESS_TOKEN}
-    if body:
-        h['Content-type']  = 'application/json'
-        body = json.dumps(body)
-        method = 'POST'
-    for num_attempt in range(1, MAX_RETRIES + 1):
-        try:
-            print(f'Calling {method} {url}\n{body}' )
-            r = requests.request(method, url, data=body, headers=h, timeout=TIMEOUT)
-            if r.status_code == 200:
-                return json.loads(r.text)
-            elif r.status_code in [429, 502, 503, 504]:
-                print(f'UMAPI timeout... (code {r.status_code} on try {num_attempt})')
-                if retry_wait <= 0:
-                    delay = randint(0, RANDOM_MAX)
-                    retry_wait = (pow(2, num_attempt - 1) * FIRST_DELAY) + delay
-                if 'Retry-After' in r.headers.keys():
-                    retry_wait = int(r.headers['Retry-After']) + 1
-            else:
-                print(f'Unexpected HTTP Status: {r.status_code}: {r.text}')
-                return
-        except Exception as e:
-            print(f'Exception encountered:\n {e}')
-            return
-        if num_attempt < MAX_RETRIES:
-            if retry_wait > 0:
-                print(f'Next retry in {retry_wait} seconds...')
-                sleep(retry_wait)
-    print(f'UMAPI timeout... giving up after {MAX_RETRIES} attempts.')
-        
-if __name__ == '__main__':
-    groups = get_groups_and_profiles()
-    if groups:
+    if not groups:
+        print('No users available for CSV export.')
+        return
+
+    # Collect all unique field names
+    fieldnames = list(dict.fromkeys(key for group in groups for key in group.keys()))
+
+    # Write CSV file
+    with open(filename, mode='w', newline='', encoding='utf-8-sig') as csvfile:
+        writer = csv.DictWriter(csvfile, fieldnames=fieldnames, extrasaction='ignore')
+
+        # Write column headers
+        writer.writeheader()
+
+        # Write group records
         for group in groups:
-            print(group)
+            row = {
+                key: (
+                    json.dumps(value, ensure_ascii=False)
+                    if isinstance(value, (dict, list)) else value
+                )
+                for key, value in group.items()
+            }
+            writer.writerow(row)
+    print( f'Successfully exported {len(groups)} groups to {filename}')
 
+
+if __name__ == '__main__':
+    try:
+        # Validate configuration
+        if not all([ACCESS_TOKEN, CLIENT_ID, ORG_ID]):
+            raise ValueError(
+                'Missing configuration. Please provide '
+                'ACCESS_TOKEN, CLIENT_ID and ORG_ID'
+            )
+        print(f'Retrieving all groups of the Org: {ORG_ID}\n')
+
+        # Retrieve groups from Adobe UMAPI
+        groups = get_groups_and_profiles()
+        print(f'\nTotal groups retrieved: {len(groups)}')
+
+        # Export results to CSV
+        export_groups_to_csv(groups, CSV_FILENAME)
+
+    except (
+        requests.exceptions.RequestException, ValueError,RuntimeError, OSError) as e:
+        print(f'Error: {e}')
+        raise SystemExit(1)
