@@ -163,41 +163,84 @@ When making calls over the internet, other transient errors can occur so it is a
 The following function definition shows a technique for handling such errors that we call *exponential backoff*. If the Retry-After header is not found then we retry sending the request after a certain number of seconds, and increase that interval with each attempt.
 
 ```python
-def make_call(method, url, body={}):
-    # call manager function with retry mechanism
-    # returns the API response
-    retry_wait = 0
-    h = {'Accept' : 'application/json',
-         'x-api-key' : CLIENT_ID,
-         'Authorization' : 'Bearer ' + ACCESS_TOKEN}
-    if body:
-        h['Content-type']  = 'application/json'
-        body = json.dumps(body)
-        method = 'POST'
+def make_call(method, url, body=None, session=None):
+    """
+    Execute an Adobe UMAPI request with retry handling.
+    """
+    headers = {
+        'Accept': 'application/json',
+        'x-api-key': CLIENT_ID,
+        'Authorization': f'Bearer {ACCESS_TOKEN}'
+    }
+    requester = session if session is not None else requests
+
     for num_attempt in range(1, MAX_RETRIES + 1):
         try:
-            print(f'Calling {method} {url}\n{body}' )
-            r = requests.request(method, url, data=body, headers=h, timeout=TIMEOUT)
-            if r.status_code == 200:
-                return json.loads(r.text)
-            elif r.status_code in [429, 502, 503, 504]:
-                print(f'UMAPI timeout... (code {r.status_code} on try {num_attempt})')
-                if retry_wait <= 0:
-                    delay = randint(0, RANDOM_MAX)
-                    retry_wait = (pow(2, num_attempt - 1) * FIRST_DELAY) + delay
-                if 'Retry-After' in r.headers.keys():
-                    retry_wait = int(r.headers['Retry-After']) + 1
+            print(f'Calling {method} {url} (attempt {num_attempt}/{MAX_RETRIES})')
+            request_kwargs = {'headers': headers, 'timeout': TIMEOUT}
+            if body is not None:
+                request_kwargs['json'] = body
+            response = requester.request(method, url, **request_kwargs)
+
+            if response.status_code == 200:
+                return response.json()
+
+            # Retryable HTTP status codes
+            elif response.status_code in RETRY_STATUS_CODES:
+                print(f'UMAPI temporary error: HTTP {response.status_code}')
+                if num_attempt == MAX_RETRIES:
+                    response.raise_for_status()
+                retry_wait = get_retry_delay(response, num_attempt)
+
+            # Non-retryable HTTP errors
             else:
-                print(f'Unexpected HTTP Status: {r.status_code}: {r.text}')
-                return
-        except Exception as e:
-            print(f'Exception encountered:\n {e}')
-            return
+                print(
+                    f'Unexpected HTTP Status: '
+                    f'{response.status_code}: {response.text}'
+                )
+                response.raise_for_status()
+                raise RuntimeError(
+                    f'Unexpected HTTP status: {response.status_code}'
+                )
+
+        # Retry temporary connection failures
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            print(f'Connection error: {e}')
+            if num_attempt == MAX_RETRIES:
+                raise RuntimeError(f'UMAPI request failed after {MAX_RETRIES} attempts')
+            retry_wait = (FIRST_DELAY * (2 ** (num_attempt - 1)) + randint(0, RANDOM_MAX))
+
         if num_attempt < MAX_RETRIES:
-            if retry_wait > 0:
-                print(f'Next retry in {retry_wait} seconds...')
-                sleep(retry_wait)
-    print(f'UMAPI timeout... giving up after {MAX_RETRIES} attempts.')
+            print(f'Next retry in {retry_wait:.2f} seconds...')
+            sleep(retry_wait)
+
+    raise RuntimeError(f'UMAPI request failed after {MAX_RETRIES} attempts')
+```
+
+where get_retry_delay function can be something like:
+
+```python
+def get_retry_delay(response, attempt):
+    """
+    Calculate retry delay using exponential backoff with jitter.
+    If the API provides a Retry-After header, it uses its value.
+    """
+    retry_after = response.headers.get('Retry-After')
+    if retry_after:
+        try:
+            return max(0, int(retry_after))
+        except ValueError:
+            try:
+                retry_date = parsedate_to_datetime(retry_after)
+                if retry_date.tzinfo is None:
+                    retry_date = retry_date.replace(tzinfo=timezone.utc)
+                return max(0, (retry_date - datetime.now(timezone.utc)).total_seconds())
+            except (TypeError, ValueError, OverflowError):
+                pass
+
+    # Exponential backoff with random jitter
+    delay = FIRST_DELAY * (2 ** (attempt - 1)) + randint(0, RANDOM_MAX)
+    return delay
 ```
 
 ## Postman collection for UMAPI samples  
